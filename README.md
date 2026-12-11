@@ -3,10 +3,16 @@
 **A desktop client for [Ollama](https://ollama.com) that shows what the model is actually doing.**
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-8b7cf6.svg)](LICENSE)
-[![Platforms](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-3a3350.svg)](#install)
+[![Platforms](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-3a3350.svg)](#quick-start)
 [![Ollama](https://img.shields.io/badge/requires-Ollama-6ee7a8.svg)](https://ollama.com/download)
 
 BTR-Ollama is a native Electron app, not another localhost page in a browser tab. It pairs streaming chat with live token, context and sampling telemetry, and adds a coding agent that can work in a real project folder — with approvals in front of every write and command.
+
+This repository is a fork of [ah3dor1/btr-ollama](https://github.com/ah3dor1/btr-ollama). It keeps the original features and adds:
+
+- **Slash commands and skills** — type `/` in the composer to open a command menu, and pick a ready-made skill from the commands dialog.
+- **A VS Code Dark Modern theme** — the dark theme uses VS Code's grey surfaces, borders and blue accent. The light theme is unchanged.
+- **A coding agent that fits smaller context windows** — prompt limits scale with `num_ctx`, and no call forces a 16384 or 32768 token context, so Ollama does not get killed for lack of memory.
 
 Everything runs against the Ollama instance you choose. Prompts, conversations and project files never go to a hosted model provider.
 
@@ -39,7 +45,7 @@ Everything runs against the Ollama instance you choose. Prompts, conversations a
 - **Sampling controls** — temperature, `top_p`, `top_k`, `repeat_penalty`, seed, `num_ctx`, `num_predict`, stop sequences and tri-state thinking.
 - **Image attachments** — attach up to six PNG, JPEG, WebP or GIF images in chats with a vision-capable model; they are sent to Ollama as native image input and stay with the conversation.
 - **Thinking control in Sampling** — switch reasoning between Auto, On and Off for thinking-capable models in the inspector's Sampling section.
-- **Two considered themes** — ink-violet dark and warm-paper light, plus a System option that follows the OS.
+- **Two considered themes** — a VS Code Dark Modern dark theme and warm-paper light, plus a System option that follows the OS.
 - **Smooth by design** — streamed text is batched to animation frames, counters animate, and numeric displays use tabular figures so they do not jitter.
 
 ## Requirements
@@ -50,10 +56,10 @@ Everything runs against the Ollama instance you choose. Prompts, conversations a
 
 ## Quick start
 
-No release or installer is required. Clone the repository and run it from source:
+A Linux AppImage is available on the [releases page](https://github.com/casualperson-1/btr-ollama/releases). No release or installer is required: you can also clone this repository and run it from source:
 
 ```bash
-git clone https://github.com/ah3dor1/btr-ollama.git
+git clone https://github.com/casualperson-1/btr-ollama.git
 cd btr-ollama
 npm install
 npm run dev
@@ -167,7 +173,7 @@ Prompts and project files are sent only to the Ollama base URL you configure. Th
 Running from source needs no packaging step. If you want a double-clickable build:
 
 ```bash
-npm run dist:linux   # AppImage + .deb
+npm run dist:linux   # AppImage (the .deb target needs an author email in package.json)
 npm run dist         # current platform: dmg on macOS, NSIS on Windows
 ```
 
@@ -186,7 +192,9 @@ build/           app icon and packaging resources
 
 ## Contributing
 
-Issues and pull requests are welcome. For a change to the app, run `npm run build` before opening a pull request and describe what you tested. Keep changes focused; the app deliberately avoids extra dependencies.
+Issues and pull requests for this fork go to [casualperson-1/btr-ollama](https://github.com/casualperson-1/btr-ollama). Changes that belong in the upstream project should go to [ah3dor1/btr-ollama](https://github.com/ah3dor1/btr-ollama) instead.
+
+For a change to the app, run `npm run build` before opening a pull request and describe what you tested. Keep changes focused; the app deliberately avoids extra dependencies.
 
 ## License
 
