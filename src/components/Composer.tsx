@@ -1,6 +1,9 @@
 import { useEffect, useRef } from 'react';
 import type { ImageAttachment } from '../types';
+import type { SlashItem } from '../lib/slash';
+import { useSlashMenu } from '../hooks/useSlashMenu';
 import { cn, formatBytes } from '../lib/format';
+import { SlashMenu } from './SlashMenu';
 import { ArrowUpIcon, CloseIcon, PaperclipIcon, StopIcon } from './icons';
 
 interface Props {
@@ -15,6 +18,7 @@ interface Props {
   onChange: (value: string) => void;
   onAttach: (files: FileList) => void;
   onRemoveImage: (id: string) => void;
+  onCommand: (item: SlashItem) => void;
   onSend: () => void;
   onStop: () => void;
 }
@@ -31,12 +35,14 @@ export function Composer({
   onChange,
   onAttach,
   onRemoveImage,
+  onCommand,
   onSend,
   onStop,
 }: Props) {
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const canSend = (value.trim().length > 0 || images.length > 0) && !busy;
+  const slash = useSlashMenu('chat', value, onCommand);
 
   useEffect(() => {
     const element = textareaRef.current;
@@ -52,23 +58,35 @@ export function Composer({
   return (
     <div className="composer-wrap">
       <div className={cn('composer', streaming && 'is-streaming')}>
-        <textarea
-          ref={textareaRef}
-          className="composer-input"
-          rows={1}
-          value={value}
-          onChange={(event) => onChange(event.target.value)}
-          onKeyDown={(event) => {
-            if (event.key !== 'Enter' || event.shiftKey || event.nativeEvent.isComposing) return;
-            if (enterToSend || event.metaKey || event.ctrlKey) {
-              event.preventDefault();
-              if (canSend) onSend();
-            }
-          }}
-          placeholder={modelName ? `Message ${modelName}…` : 'Select a model to begin…'}
-          aria-label="Message"
-          spellCheck
-        />
+        <div className="composer-field">
+          <textarea
+            ref={textareaRef}
+            className="composer-input"
+            rows={1}
+            value={value}
+            onChange={(event) => onChange(event.target.value)}
+            onKeyDown={(event) => {
+              if (slash.onKeyDown(event)) return;
+              if (event.key !== 'Enter' || event.shiftKey || event.nativeEvent.isComposing) return;
+              if (enterToSend || event.metaKey || event.ctrlKey) {
+                event.preventDefault();
+                if (canSend) onSend();
+              }
+            }}
+            onBlur={() => slash.dismiss()}
+            placeholder={modelName ? `Message ${modelName}…  Type / for commands` : 'Select a model to begin…'}
+            aria-label="Message"
+            spellCheck
+          />
+          {slash.open && (
+            <SlashMenu
+              items={slash.items}
+              active={slash.active}
+              onPick={slash.pick}
+              onHover={slash.hover}
+            />
+          )}
+        </div>
 
         {images.length > 0 && (
           <div className="composer-attachments" aria-label="Attached images">
@@ -148,6 +166,16 @@ export function Composer({
                     </span>
                   </>
                 )}
+                <span className="sep">·</span>
+                <button
+                  type="button"
+                  className="composer-slash-hint"
+                  onMouseDown={(event) => event.preventDefault()}
+                  onClick={() => onChange('/')}
+                  title="Show commands and skills"
+                >
+                  / commands
+                </button>
               </>
             )}
           </div>

@@ -10,13 +10,16 @@ import type {
 } from '../types';
 import {
   AGENT_INTERACTIVE_TOOLS,
-  AGENT_READ_TOOLS,
+  AGENT_NO_APPROVAL_TOOLS,
   projectBasename,
   toolCallLabel,
 } from '../lib/agent';
 import { cn, formatTime } from '../lib/format';
+import type { SlashItem } from '../lib/slash';
+import { useSlashMenu } from '../hooks/useSlashMenu';
 import { Markdown } from './Markdown';
 import { ModelPicker } from './ModelPicker';
+import { SlashMenu } from './SlashMenu';
 import {
   AlertIcon,
   ArrowUpIcon,
@@ -27,6 +30,7 @@ import {
   FolderIcon,
   MessageIcon,
   PencilIcon,
+  RefreshIcon,
   SearchIcon,
   ShieldIcon,
   StopIcon,
@@ -48,6 +52,7 @@ interface Props {
   onChangeDraft: (value: string) => void;
   onSend: (text?: string) => void;
   onStop: () => void;
+  onCommand: (item: SlashItem) => void;
   onUsePrompt: (text: string) => void;
   onModelChange: (name: string) => void;
   onNewProject: () => void;
@@ -56,6 +61,8 @@ interface Props {
   onResolveApproval: (approved: boolean) => void;
   onResolveQuestion: (answer: string | null) => void;
   onSetAutoAcceptCommands: (enabled: boolean) => void;
+  undoAvailable: boolean;
+  onUndoLastChange: () => void;
 }
 
 const STARTERS = [
@@ -75,6 +82,7 @@ const STARTERS = [
 
 const TOOL_ICONS = {
   ask_user: MessageIcon,
+  update_plan: CheckIcon,
   list_files: FolderIcon,
   read_file: FileTextIcon,
   search_files: SearchIcon,
@@ -97,6 +105,13 @@ function toolArgumentPreview(call: AgentToolCall): string {
   const args = call.arguments || {};
   if (call.name === 'run_command') return String(args.command ?? '');
   if (call.name === 'ask_user') return String(args.question ?? '');
+  if (call.name === 'update_plan') {
+    const steps = Array.isArray(args.steps) ? args.steps : [];
+    const done = steps.filter(
+      (step) => step && typeof step === 'object' && (step as { status?: string }).status === 'completed',
+    ).length;
+    return `${steps.length} steps · ${done} done`;
+  }
   if (call.name === 'search_files') {
     return `${String(args.query ?? '')}${args.path ? ` in ${String(args.path)}` : ''}`;
   }
@@ -141,6 +156,16 @@ function toolDetails(message: AgentMessage): string {
       'With:',
       String(args.new_text ?? ''),
     ].join('\n');
+  }
+  if (call.name === 'update_plan') {
+    const steps = Array.isArray(args.steps) ? args.steps : [];
+    return steps
+      .map((step) => {
+        const item = (step && typeof step === 'object' ? step : {}) as { step?: unknown; status?: unknown };
+        const mark = item.status === 'completed' ? '[x]' : item.status === 'in_progress' ? '[>]' : '[ ]';
+        return `${mark} ${String(item.step ?? '')}`;
+      })
+      .join('\n');
   }
   if (call.name === 'ask_user') {
     return [
@@ -242,6 +267,7 @@ export function CodeWorkspace({
   onChangeDraft,
   onSend,
   onStop,
+  onCommand,
   onUsePrompt,
   onModelChange,
   onNewProject,
@@ -250,6 +276,8 @@ export function CodeWorkspace({
   onResolveApproval,
   onResolveQuestion,
   onSetAutoAcceptCommands,
+  undoAvailable,
+  onUndoLastChange,
 }: Props) {
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -258,6 +286,7 @@ export function CodeWorkspace({
   const lastMessageCount = useRef(0);
 
   const canSend = Boolean(session && linkedModel && draft.trim() && !busy);
+  const slash = useSlashMenu('code', draft, onCommand);
 
   useEffect(() => {
     const element = textareaRef.current;
@@ -324,6 +353,16 @@ export function CodeWorkspace({
               </button>
             )}
           </div>
+          <button
+            type="button"
+            className="btn btn-ghost btn-sm code-new-project"
+            onClick={onUndoLastChange}
+            disabled={!undoAvailable}
+            title="Put back the file content from before the last edit"
+          >
+            <RefreshIcon size={14} />
+            Undo last change
+          </button>
           <button type="button" className="btn btn-ghost btn-sm code-new-project" onClick={onNewProject}>
             <FolderIcon size={14} />
             New project
@@ -407,6 +446,28 @@ export function CodeWorkspace({
             )}
 
             <div className="code-thread">
+              {session.plan && session.plan.length > 0 && (
+                <div className="agent-plan">
+                  <div className="agent-plan-head">
+                    <CheckIcon size={14} />
+                    <span>Plan</span>
+                    <span className="agent-plan-count">
+                      {session.plan.filter((item) => item.status === 'completed').length} of{' '}
+                      {session.plan.length} done
+                    </span>
+                  </div>
+                  <ol className="agent-plan-list">
+                    {session.plan.map((item, index) => (
+                      <li key={`${index}-${item.step}`} className={cn('agent-plan-step', `is-${item.status}`)}>
+                        <span className="agent-plan-mark">
+                          {item.status === 'completed' ? <CheckIcon size={11} /> : null}
+                        </span>
+                        <span>{item.step}</span>
+                      </li>
+                    ))}
+                  </ol>
+                </div>
+              )}
               {session.messages.length === 0 ? (
                 <section className="code-start">
                   <p className="code-empty-kicker">Project linked</p>
@@ -489,7 +550,7 @@ export function CodeWorkspace({
                   const asking = question?.messageId === message.id;
                   const detail = toolDetails(message);
                   const mutating =
-                    !AGENT_READ_TOOLS.has(call.name) && !AGENT_INTERACTIVE_TOOLS.has(call.name);
+                    !AGENT_NO_APPROVAL_TOOLS.has(call.name) && !AGENT_INTERACTIVE_TOOLS.has(call.name);
                   const status = message.toolStatus ?? 'done';
                   const questionOptions = Array.isArray(call.arguments.options)
                     ? call.arguments.options.map(String).filter(Boolean).slice(0, 4)
@@ -592,6 +653,7 @@ export function CodeWorkspace({
 
           <div className="code-composer-wrap">
             <div className="code-composer">
+              <div className="composer-field">
               <textarea
                 ref={textareaRef}
                 className="code-composer-input"
@@ -599,12 +661,14 @@ export function CodeWorkspace({
                 value={draft}
                 onChange={(event) => onChangeDraft(event.target.value)}
                 onKeyDown={(event) => {
+                  if (slash.onKeyDown(event)) return;
                   if (event.key !== 'Enter' || event.shiftKey || event.nativeEvent.isComposing) return;
                   if (event.metaKey || event.ctrlKey || !event.shiftKey) {
                     event.preventDefault();
                     if (canSend) onSend();
                   }
                 }}
+                onBlur={() => slash.dismiss()}
                 placeholder={
                   noModel
                     ? 'Link a tool-capable model to start…'
@@ -618,8 +682,27 @@ export function CodeWorkspace({
                 disabled={!session || noModel}
                 spellCheck
               />
+              {slash.open && (
+                <SlashMenu
+                  items={slash.items}
+                  active={slash.active}
+                  onPick={slash.pick}
+                  onHover={slash.hover}
+                />
+              )}
+              </div>
               <div className="code-composer-bar">
                 <div className="code-composer-meta">
+                  <button
+                    type="button"
+                    className="composer-slash-hint"
+                    onMouseDown={(event) => event.preventDefault()}
+                    onClick={() => onChangeDraft('/')}
+                    title="Show commands"
+                  >
+                    / commands
+                  </button>
+                  <span className="sep">·</span>
                   <span>{linkedModel || 'No model linked'}</span>
                   <span className="sep">·</span>
                   <button

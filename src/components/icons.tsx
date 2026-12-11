@@ -282,12 +282,12 @@ export function Logo({ size = 34 }: { size?: number }) {
     <svg width={size} height={size} viewBox="0 0 36 36" fill="none" aria-hidden="true" className="brand-mark">
       <defs>
         <linearGradient id={`${id}-ring`} x1="9" y1="7" x2="27" y2="29" gradientUnits="userSpaceOnUse">
-          <stop stopColor="#dccbe9" />
-          <stop offset="1" stopColor="#8f6fac" />
+          <stop stopColor="#9cc7f0" />
+          <stop offset="1" stopColor="#3794ff" />
         </linearGradient>
         <linearGradient id={`${id}-bg`} x1="4" y1="2" x2="32" y2="34" gradientUnits="userSpaceOnUse">
-          <stop stopColor="#1b1424" />
-          <stop offset="1" stopColor="#100b16" />
+          <stop stopColor="#2d2d30" />
+          <stop offset="1" stopColor="#1e1e1e" />
         </linearGradient>
       </defs>
       <rect x="1" y="1" width="34" height="34" rx="9" fill={`url(#${id}-bg)`} />
@@ -302,7 +302,7 @@ export function Logo({ size = 34 }: { size?: number }) {
         strokeLinecap="round"
       />
       <circle cx="18" cy="18" r="4.6" stroke={`url(#${id}-ring)`} strokeWidth="1.1" opacity="0.55" />
-      <circle cx="18" cy="18" r="1.5" fill="#e8dccd" />
+      <circle cx="18" cy="18" r="1.5" fill="#ffffff" />
     </svg>
   );
 }

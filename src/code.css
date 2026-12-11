@@ -518,6 +518,83 @@
   font-size: 11.5px;
 }
 
+/* task plan ---------------------------------------------------------- */
+
+.agent-plan {
+  display: grid;
+  gap: 6px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-soft);
+}
+
+.agent-plan-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--text-2);
+  font-size: 11.5px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.agent-plan-count {
+  margin-left: auto;
+  color: var(--text-3);
+  font-weight: 500;
+  letter-spacing: 0;
+  text-transform: none;
+}
+
+.agent-plan-list {
+  display: grid;
+  gap: 3px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.agent-plan-step {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  color: var(--text-2);
+  font-size: 12.5px;
+  line-height: 1.4;
+}
+
+.agent-plan-mark {
+  display: grid;
+  width: 15px;
+  height: 15px;
+  flex: 0 0 auto;
+  place-items: center;
+  margin-top: 1px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  color: var(--text-3);
+}
+
+.agent-plan-step.is-in_progress {
+  color: var(--text-1);
+}
+
+.agent-plan-step.is-in_progress .agent-plan-mark {
+  border-color: rgba(217, 178, 120, 0.5);
+  background: color-mix(in srgb, var(--amber) 14%, transparent);
+}
+
+.agent-plan-step.is-completed {
+  color: var(--text-3);
+}
+
+.agent-plan-step.is-completed .agent-plan-mark {
+  border-color: rgba(110, 231, 168, 0.4);
+  color: var(--green, #6ee7a8);
+}
+
 /* tool cards --------------------------------------------------------- */
 
 .agent-tool {
@@ -816,7 +893,7 @@
 .code-composer {
   max-width: 880px;
   margin: 0 auto;
-  overflow: hidden;
+  overflow: visible;
   border: 1px solid var(--border-2);
   border-radius: 11px;
   background: var(--composer-bg);

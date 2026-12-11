@@ -92,35 +92,98 @@ async function persistStore() {
 const normalizeBase = (value) =>
   String(value || 'http://127.0.0.1:11434').trim().replace(/\/+$/, '');
 
+const TRANSIENT_NETWORK_CODES = new Set([
+  'ECONNREFUSED',
+  'ECONNRESET',
+  'EPIPE',
+  'ETIMEDOUT',
+  'EHOSTUNREACH',
+  'ENETUNREACH',
+  'EAI_AGAIN',
+  'UND_ERR_SOCKET',
+  'UND_ERR_CONNECT_TIMEOUT',
+]);
+
+function networkCause(err) {
+  if (!err) return '';
+  const cause = err.cause;
+  if (cause && typeof cause === 'object') return String(cause.code || cause.message || '');
+  if (typeof cause === 'string') return cause;
+  return String(err.code || '');
+}
+
+/**
+ * Heavy use can run this machine out of memory. The kernel then kills Ollama
+ * and systemd starts it again a few seconds later. A request made in that gap
+ * fails the same way a stopped daemon does, so the app waits and asks again.
+ */
+function isTransientNetworkError(err) {
+  if (!err) return false;
+  const cause = networkCause(err).toUpperCase();
+  if (cause) return TRANSIENT_NETWORK_CODES.has(cause);
+  return /fetch failed|other side closed|socket hang up/i.test(err.message || '');
+}
+
+/** Wait, but wake up at once when the user stops the run. */
+function pause(ms, signal) {
+  return new Promise((resolve, reject) => {
+    const abort = () => {
+      clearTimeout(timer);
+      reject(signal && signal.reason instanceof Error ? signal.reason : new Error('Stopped.'));
+    };
+    if (signal && signal.aborted) {
+      abort();
+      return;
+    }
+    const timer = setTimeout(() => {
+      if (signal) signal.removeEventListener('abort', abort);
+      resolve();
+    }, ms);
+    if (signal) signal.addEventListener('abort', abort, { once: true });
+  });
+}
+
 function describeNetworkError(err, baseUrl) {
   if (!err) return 'Unknown error';
   if (err.name === 'TimeoutError' || err.name === 'AbortError') {
     return `Ollama did not respond at ${baseUrl}. Is the daemon running?`;
   }
-  const cause = err.cause && (err.cause.code || err.cause.message);
-  if (cause === 'ECONNREFUSED' || /fetch failed/i.test(err.message || '')) {
-    return `Could not reach Ollama at ${baseUrl}. Start it with "ollama serve".`;
+  if (networkCause(err).toUpperCase() === 'ECONNREFUSED') {
+    return `Could not reach Ollama at ${baseUrl}. It may be stopped or starting again. Start it with "ollama serve" if it stays down.`;
+  }
+  if (isTransientNetworkError(err)) {
+    return `Ollama closed the connection at ${baseUrl}. It may have restarted. Send the message again.`;
   }
   return err.message || String(err);
 }
 
-async function ollamaJson(baseUrl, route, init) {
+async function ollamaJson(baseUrl, route, init, attempts = 3) {
   const base = normalizeBase(baseUrl);
-  const res = await fetch(`${base}${route}`, {
-    ...init,
-    headers: { 'Content-Type': 'application/json', ...(init && init.headers) },
-    signal: AbortSignal.timeout(8000),
-  });
-  if (!res.ok) {
-    let detail = '';
+  let lastError = null;
+  for (let attempt = 0; attempt < attempts; attempt += 1) {
     try {
-      detail = (await res.text()).slice(0, 300);
-    } catch {
-      /* ignore */
+      const res = await fetch(`${base}${route}`, {
+        ...init,
+        headers: { 'Content-Type': 'application/json', ...(init && init.headers) },
+        signal: AbortSignal.timeout(8000),
+      });
+      if (!res.ok) {
+        let detail = '';
+        try {
+          detail = (await res.text()).slice(0, 300);
+        } catch {
+          /* ignore */
+        }
+        throw new Error(`Ollama ${route} returned ${res.status}${detail ? ` — ${detail}` : ''}`);
+      }
+      return await res.json();
+    } catch (err) {
+      lastError = err;
+      if (!isTransientNetworkError(err) || attempt === attempts - 1) throw err;
+      await pause(attempt === 0 ? 700 : 1800);
     }
-    throw new Error(`Ollama ${route} returned ${res.status}${detail ? ` — ${detail}` : ''}`);
   }
-  return res.json();
+  throw lastError || new Error(`Ollama ${route} did not answer.`);
 }
 
 /* ------------------------------------------------------------------ */
@@ -209,6 +272,74 @@ function parseHuggingFaceModels(models) {
       };
     })
     .filter(Boolean);
+}
+
+/**
+ * Load a model at the configured window. An empty prompt with a small
+ * num_predict is Ollama's own way to load a model without a real answer.
+ */
+async function preloadModelContext(baseUrl, model, numCtx, keepAlive) {
+  const tokens = Math.round(Number(numCtx));
+  const body = { model, prompt: '', stream: false, options: { num_ctx: tokens, num_predict: 1 } };
+  if (keepAlive) body.keep_alive = keepAlive;
+  const res = await fetch(`${normalizeBase(baseUrl)}/api/generate`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(10 * 60 * 1000),
+  });
+  const raw = await res.text().catch(() => '');
+  if (!res.ok) {
+    let detail = '';
+    try {
+      const parsed = JSON.parse(raw);
+      detail = parsed && parsed.error ? String(parsed.error) : raw.slice(0, 300);
+    } catch {
+      detail = raw.slice(0, 300);
+    }
+    throw new Error(`Ollama returned ${res.status}${detail ? ` — ${detail}` : ''}`);
+  }
+  return { model, numCtx: tokens };
+}
+
+/**
+ * `/api/tags` is a read and takes no context setting, but Ollama keeps whatever
+ * window a model was loaded with. This asks any loaded model that uses a
+ * larger window to load again at the configured one. It never raises a window,
+ * so a listing refresh cannot bring back the old 32k memory peak.
+ */
+async function alignLoadedWindows(baseUrl, numCtx, keepAlive) {
+  const tokens = Math.round(Number(numCtx));
+  if (!Number.isFinite(tokens) || tokens <= 0) return [];
+  let ps;
+  try {
+    ps = await ollamaJson(baseUrl, '/api/ps', undefined, 2);
+  } catch {
+    return [];
+  }
+  const changed = [];
+  for (const item of Array.isArray(ps.models) ? ps.models : []) {
+    const name = typeof item.model === 'string' && item.model
+      ? item.model
+      : typeof item.name === 'string' ? item.name : '';
+    const loaded = Number(item.context_length);
+    if (!name || !Number.isFinite(loaded) || loaded <= tokens) continue;
+    try {
+      await preloadModelContext(baseUrl, name, tokens, keepAlive);
+      changed.push(`${name} (${loaded} → ${tokens})`);
+    } catch {
+      /* a failed reload must not break the model list */
+    }
+  }
+  return changed;
+}
+
+async function listModelsWithContext(baseUrl, numCtx, keepAlive) {
+  const data = await ollamaJson(baseUrl, '/api/tags');
+  const models = Array.isArray(data.models) ? data.models : [];
+  const tokens = Number.isFinite(Number(numCtx)) && Number(numCtx) > 0 ? Math.round(Number(numCtx)) : null;
+  const reloaded = tokens ? await alignLoadedWindows(baseUrl, tokens, keepAlive) : [];
+  return { models, contextWindow: tokens, reloaded };
 }
 
 async function searchHubModels(provider, query) {
@@ -409,12 +540,22 @@ async function streamChat(win, payload) {
 
   let terminal = false;
   try {
-    const res = await fetch(`${normalizeBase(baseUrl)}/api/chat`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-      signal: controller.signal,
-    });
+    let res = null;
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        res = await fetch(`${normalizeBase(baseUrl)}/api/chat`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+          signal: controller.signal,
+        });
+        break;
+      } catch (err) {
+        // Nothing was shown yet, so a daemon that is starting again can be retried.
+        if (controller.signal.aborted || !isTransientNetworkError(err) || attempt >= 2) throw err;
+        await pause(attempt === 0 ? 1000 : 2500, controller.signal);
+      }
+    }
 
     if (!res.ok || !res.body) {
       let detail = '';
@@ -507,6 +648,7 @@ async function streamChat(win, payload) {
 
 const AGENT_TOOL_NAMES = new Set([
   'ask_user',
+  'update_plan',
   'list_files',
   'read_file',
   'search_files',
@@ -543,6 +685,142 @@ const AGENT_IGNORED_DIRS = new Set([
 
 const AGENT_MAX_FILE_BYTES = 1024 * 1024;
 const AGENT_MAX_TOOL_OUTPUT = 20000;
+
+/**
+ * Checkpoints: the last file changes per project, newest last. They live in
+ * memory only, so they are a safety net for this session, not a history log.
+ */
+const agentSnapshots = new Map();
+const AGENT_SNAPSHOT_LIMIT = 20;
+
+async function snapshotAgentFile(root, file) {
+  let previous = null;
+  try {
+    const stat = await fs.stat(file);
+    if (stat.isFile() && stat.size <= AGENT_MAX_FILE_BYTES) previous = await fs.readFile(file, 'utf8');
+  } catch {
+    previous = null;
+  }
+  const stack = agentSnapshots.get(root) || [];
+  stack.push({ path: file, previous, at: Date.now() });
+  while (stack.length > AGENT_SNAPSHOT_LIMIT) stack.shift();
+  agentSnapshots.set(root, stack);
+}
+
+async function undoAgentChange(projectPath) {
+  const root = await resolveAgentRoot(projectPath);
+  const stack = agentSnapshots.get(root) || [];
+  const entry = stack.pop();
+  if (!entry) return { ok: false, error: 'There is no saved change to undo in this project.' };
+  const rel = path.relative(root, entry.path).split(path.sep).join('/');
+  try {
+    if (entry.previous === null) await fs.rm(entry.path, { force: true });
+    else await fs.writeFile(entry.path, entry.previous, 'utf8');
+  } catch (err) {
+    stack.push(entry);
+    return { ok: false, error: `Could not undo ${rel}: ${err.message}` };
+  }
+  return {
+    ok: true,
+    output: `${entry.previous === null ? 'Deleted' : 'Restored'} ${rel}.`,
+    meta: { path: rel, remaining: stack.length },
+  };
+}
+
+/** Small models often invent a tool name. Map the common ones onto our tools. */
+const AGENT_TOOL_ALIASES = {
+  read: 'read_file',
+  cat: 'read_file',
+  view: 'read_file',
+  readfile: 'read_file',
+  open_file: 'read_file',
+  ls: 'list_files',
+  list: 'list_files',
+  list_dir: 'list_files',
+  list_directory: 'list_files',
+  tree: 'list_files',
+  grep: 'search_files',
+  rg: 'search_files',
+  search: 'search_files',
+  find_text: 'search_files',
+  write: 'write_file',
+  create_file: 'write_file',
+  save_file: 'write_file',
+  edit: 'replace_in_file',
+  patch: 'replace_in_file',
+  str_replace: 'replace_in_file',
+  edit_file: 'replace_in_file',
+  bash: 'run_command',
+  shell: 'run_command',
+  exec: 'run_command',
+  execute: 'run_command',
+  terminal: 'run_command',
+  cmd: 'run_command',
+  diff: 'git_diff',
+  git_status: 'git_diff',
+  ask: 'ask_user',
+  todo: 'update_plan',
+  plan: 'update_plan',
+  update_todos: 'update_plan',
+  write_todos: 'update_plan',
+};
+
+function canonicalAgentToolName(name) {
+  if (typeof name !== 'string') return '';
+  const key = name.trim().toLowerCase().replace(/[\s-]+/g, '_');
+  if (AGENT_TOOL_NAMES.has(key)) return key;
+  return AGENT_TOOL_ALIASES[key] || key;
+}
+
+/** Accept the argument names small models tend to use for the same thing. */
+function normalizeAgentArgs(name, args) {
+  const source = args && typeof args === 'object' && !Array.isArray(args) ? { ...args } : {};
+  const pick = (...keys) => {
+    for (const key of keys) {
+      if (source[key] !== undefined && source[key] !== null) return source[key];
+    }
+    return undefined;
+  };
+  const out = { ...source };
+
+  if (name === 'run_command') {
+    const command = pick('command', 'cmd', 'shell', 'script', 'commands', 'command_line', 'input');
+    if (Array.isArray(command)) out.command = command.map(String).join(' && ');
+    else if (typeof command === 'string') out.command = command;
+    else if (typeof command === 'number') out.command = String(command);
+    if (out.cwd === undefined) {
+      const cwd = pick('dir', 'directory', 'working_directory', 'workdir');
+      if (typeof cwd === 'string') out.cwd = cwd;
+    }
+  } else if (name === 'read_file' || name === 'list_files' || name === 'write_file' || name === 'replace_in_file') {
+    const target = pick('path', 'file', 'filepath', 'file_path', 'filename', 'target', 'name', 'directory', 'dir', 'folder');
+    if (typeof target === 'string') out.path = target;
+    if (name === 'write_file' && typeof out.content !== 'string') {
+      const content = pick('text', 'body', 'code', 'new_content');
+      if (typeof content === 'string') out.content = content;
+    }
+    if (name === 'replace_in_file') {
+      const oldText = pick('old_text', 'old', 'find', 'search', 'old_string');
+      const newText = pick('new_text', 'new', 'replace', 'replacement', 'new_string');
+      if (typeof oldText === 'string') out.old_text = oldText;
+      if (typeof newText === 'string') out.new_text = newText;
+    }
+  } else if (name === 'search_files') {
+    const query = pick('query', 'pattern', 'text', 'q', 'search');
+    if (typeof query === 'string') out.query = query;
+  } else if (name === 'update_plan') {
+    const steps = pick('steps', 'todos', 'plan', 'items', 'tasks');
+    if (Array.isArray(steps)) {
+      out.steps = steps.map((item) =>
+        typeof item === 'string' ? { step: item, status: 'pending' } : item,
+      );
+    }
+  } else if (name === 'ask_user') {
+    const question = pick('question', 'message', 'prompt', 'text');
+    if (typeof question === 'string') out.question = question;
+  }
+  return out;
+}
 
 function agentInside(root, candidate) {
   const rel = path.relative(root, candidate);
@@ -824,9 +1102,38 @@ async function listAgentFiles(root, args) {
   };
 }
 
+/** When a path is wrong, name what is actually there so the model can correct it. */
+async function nearestAgentFiles(file) {
+  const dir = path.dirname(file);
+  const wanted = path.basename(file).toLowerCase();
+  const entries = await fs.readdir(dir, { withFileTypes: true }).catch(() => []);
+  const names = entries
+    .filter((entry) => !entry.isSymbolicLink() && !agentSensitiveName(entry.name))
+    .map((entry) => entry.name);
+  const stem = wanted.split('.')[0].slice(0, 4);
+  const close = names.filter((name) => {
+    const lower = name.toLowerCase();
+    return stem && (lower.includes(stem) || stem.includes(lower.split('.')[0].slice(0, 4)));
+  });
+  const list = (close.length ? close : names).slice(0, 6);
+  return list.map((name) => path.join(dir, name));
+}
+
 async function readAgentFile(root, args) {
   const file = await resolveAgentPath(root, args.path);
-  const text = await readAgentText(file);
+  let text;
+  try {
+    text = await readAgentText(file);
+  } catch (err) {
+    if (!/File not found|not a file/i.test(err.message)) throw err;
+    const near = await nearestAgentFiles(file);
+    const shown = near.map((item) => path.relative(root, item).split(path.sep).join('/'));
+    throw new Error(
+      `File not found: ${String(args.path ?? '')}.${
+        shown.length ? ` Files that exist near it: ${shown.join(', ')}.` : ' That folder has no files.'
+      }`,
+    );
+  }
   const lines = text.split(/\r?\n/);
   const start = Math.max(1, Math.floor(Number(args.start_line) || 1));
   const requestedEnd = Math.floor(Number(args.end_line) || start + 399);
@@ -892,6 +1199,7 @@ async function writeAgentFile(root, args) {
   const existed = await fs.stat(file).catch(() => null);
   if (existed && !existed.isFile()) throw new Error('That path is not a file.');
   await fs.mkdir(path.dirname(file), { recursive: true });
+  await snapshotAgentFile(root, file);
   await fs.writeFile(file, content, 'utf8');
   const rel = path.relative(root, file).split(path.sep).join('/');
   const lines = content ? content.split(/\r?\n/).length : 0;
@@ -902,6 +1210,25 @@ async function writeAgentFile(root, args) {
   };
 }
 
+/** Replace a block even when indentation or trailing spaces differ from the file. */
+function flexibleReplace(text, oldText, newText, replaceAll) {
+  const pattern = oldText
+    .split(/\r?\n/)
+    .map((line) => escapeRegExp(line.trim()).replace(/ /g, '\\s+'))
+    .join('\\s*\\r?\\n\\s*');
+  if (!pattern) return null;
+  let globalMatcher;
+  try {
+    globalMatcher = new RegExp(pattern, 'g');
+  } catch {
+    return null;
+  }
+  const matches = text.match(globalMatcher) || [];
+  if (!matches.length) return null;
+  const matcher = replaceAll ? globalMatcher : new RegExp(pattern);
+  return { text: text.replace(matcher, () => newText), count: replaceAll ? matches.length : 1 };
+}
+
 async function replaceAgentFile(root, args) {
   const oldText = typeof args.old_text === 'string' ? args.old_text : '';
   const newText = typeof args.new_text === 'string' ? args.new_text : '';
@@ -909,10 +1236,24 @@ async function replaceAgentFile(root, args) {
   if (oldText === newText) throw new Error('old_text and new_text are identical.');
   const file = await resolveAgentPath(root, args.path);
   const text = await readAgentText(file);
-  const occurrences = text.split(oldText).length - 1;
-  if (!occurrences) throw new Error('That exact text was not found in the file.');
   const replaceAll = Boolean(args.replace_all);
-  const next = replaceAll ? text.split(oldText).join(newText) : text.replace(oldText, newText);
+  let occurrences = text.split(oldText).length - 1;
+  let next = replaceAll ? text.split(oldText).join(newText) : text.replace(oldText, newText);
+  if (!occurrences) {
+    // Models often copy code with different indentation. Retry once with whitespace
+    // normalised on both sides before failing, and tell the model what went wrong.
+    const flexible = flexibleReplace(text, oldText, newText, replaceAll);
+    if (!flexible) {
+      const firstLine = oldText.split(/\r?\n/).map((line) => line.trim()).find(Boolean) || '';
+      const hint = firstLine
+        ? ` No line in the file contains "${firstLine.slice(0, 120)}". Read the file again and copy the current text exactly.`
+        : '';
+      throw new Error(`That exact text was not found in the file.${hint}`);
+    }
+    occurrences = flexible.count;
+    next = flexible.text;
+  }
+  await snapshotAgentFile(root, file);
   await fs.writeFile(file, next, 'utf8');
   const rel = path.relative(root, file).split(path.sep).join('/');
   return {
@@ -922,10 +1263,52 @@ async function replaceAgentFile(root, args) {
   };
 }
 
+/** Commands that cannot work in a shell with no terminal attached. */
+const AGENT_BLOCKED_COMMANDS = [
+  {
+    test: /(^|[;&|]\s*)(sudo|doas|su)\b/,
+    reason:
+      'No password prompt can be answered here. Run the same command without sudo. If it needs root, say so in your answer instead.',
+  },
+  {
+    test: /^\s*(vim|vi|nvim|nano|emacs|less|more|man|top|htop|watch|ncdu|tmux|screen|fzf)\b/,
+    reason:
+      'That program needs a terminal and will hang. Use a non-interactive command instead, for example ps, ss, systemctl status --no-pager, head or tail.',
+  },
+  {
+    test: /\b(tail|journalctl)\b[^\n]*\s-f\b/,
+    reason: 'A follow (-f) command never ends. Read the last lines with tail -n 100 instead.',
+  },
+  {
+    test: /^\s*(ssh|telnet|ftp|sftp|passwd|mysql|psql|redis-cli|sqlite3)\b/,
+    reason: 'That command opens an interactive session. Use a single non-interactive command, or report what you need.',
+  },
+];
+
+/** Safe flags that stop a pager or a prompt from blocking the run. */
+function nonInteractiveCommand(command) {
+  let next = command;
+  if (/\bsystemctl\s+(status|list-units|list-timers|list-sockets)\b/.test(next) && !/--no-pager/.test(next)) {
+    next = next.replace(/\bsystemctl\s+(status|list-units|list-timers|list-sockets)\b/, (match) => `${match} --no-pager`);
+  }
+  if (/\bjournalctl\b/.test(next) && !/--no-pager/.test(next)) next = next.replace(/\bjournalctl\b/, 'journalctl --no-pager');
+  if (/\b(apt-get|apt)\s+install\b/.test(next) && !/\s-y(\s|$)/.test(next)) {
+    next = next.replace(/\b(apt-get|apt)\s+install\b/, (match) => `${match} -y`);
+  }
+  if (/\b(dnf|yum)\s+install\b/.test(next) && !/\s-y(\s|$)/.test(next)) {
+    next = next.replace(/\b(dnf|yum)\s+install\b/, (match) => `${match} -y`);
+  }
+  return next;
+}
+
 async function commandAgentProject(root, args) {
-  const command = typeof args.command === 'string' ? args.command.trim() : '';
-  if (!command) throw new Error('A command is required.');
+  let command = typeof args.command === 'string' ? args.command.trim() : '';
+  if (!command) throw new Error('A command is required. Send one shell command in the command field.');
   if (command.length > 4000) throw new Error('Command is too long.');
+  for (const rule of AGENT_BLOCKED_COMMANDS) {
+    if (rule.test.test(command)) throw new Error(`The harness did not run this command. ${rule.reason}`);
+  }
+  command = nonInteractiveCommand(command);
   const cwd = await resolveAgentPath(root, args.cwd || '.', { allowRoot: true });
   const cwdStat = await fs.stat(cwd).catch(() => null);
   if (!cwdStat || !cwdStat.isDirectory()) throw new Error('Command working directory not found.');
@@ -985,10 +1368,13 @@ async function runAgentTool(payload) {
   const root = await resolveAgentRoot(payload?.projectPath);
   const name = typeof payload?.name === 'string' ? payload.name : '';
   if (!AGENT_TOOL_NAMES.has(name)) throw new Error(`Unknown tool: ${name || '(missing)'}`);
-  const args = payload?.args && typeof payload.args === 'object' && !Array.isArray(payload.args) ? payload.args : {};
+  const rawArgs = payload?.args && typeof payload.args === 'object' && !Array.isArray(payload.args) ? payload.args : {};
+  const args = normalizeAgentArgs(name, rawArgs);
   switch (name) {
     case 'ask_user':
       throw new Error('Questions are handled by the coding workspace.');
+    case 'update_plan':
+      return { ok: true, output: 'Plan saved by the coding workspace.', meta: {} };
     case 'list_files':
       return listAgentFiles(root, args);
     case 'read_file':
@@ -1024,9 +1410,13 @@ function normalizeAgentToolCalls(value) {
         args = {};
       }
     }
+    const name = canonicalAgentToolName(fn.name);
     calls.push({
-      name: fn.name,
-      arguments: args && typeof args === 'object' && !Array.isArray(args) ? args : {},
+      name,
+      arguments: normalizeAgentArgs(
+        name,
+        args && typeof args === 'object' && !Array.isArray(args) ? args : {},
+      ),
     });
   }
   return calls;
@@ -1043,7 +1433,7 @@ function collectAgentTextCall(value, output) {
   }
   const fn = value.function && typeof value.function === 'object' ? value.function : null;
   const name = fn && typeof fn.name === 'string' ? fn.name : typeof value.name === 'string' ? value.name : null;
-  const toolName = !name && typeof value.tool === 'string' ? value.tool : name;
+  const toolName = canonicalAgentToolName(!name && typeof value.tool === 'string' ? value.tool : name);
   if (toolName && AGENT_TOOL_NAMES.has(toolName)) {
     output.push({
       function: {
@@ -1126,6 +1516,41 @@ function parseAgentTextToolCalls(content) {
   return { calls, content: cleaned };
 }
 
+/** Delays between turns when Ollama drops the connection, e.g. after an OOM restart. */
+const AGENT_RETRY_DELAYS = [1000, 2000, 4000, 8000, 8000];
+
+/** A 500 from a crashed runner looks different from a bad prompt or template. */
+function looksLikeRunnerCrash(text) {
+  return /runner|terminated|killed|out of memory|signal|unexpected EOF|loading model/i.test(String(text || ''));
+}
+
+async function postAgentChat(url, body, controller) {
+  for (let attempt = 0; ; attempt += 1) {
+    let res;
+    try {
+      res = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body,
+        signal: controller.signal,
+      });
+    } catch (err) {
+      if (controller.signal.aborted) throw err;
+      if (!isTransientNetworkError(err) || attempt >= AGENT_RETRY_DELAYS.length) throw err;
+      await pause(AGENT_RETRY_DELAYS[attempt], controller.signal);
+      continue;
+    }
+    const raw = await res.text().catch(() => '');
+    const retryStatus = [500, 502, 503, 504].includes(res.status)
+      && looksLikeRunnerCrash(raw)
+      && attempt < AGENT_RETRY_DELAYS.length;
+    if (!retryStatus || controller.signal.aborted) {
+      return { ok: res.ok, status: res.status, raw };
+    }
+    await pause(AGENT_RETRY_DELAYS[attempt], controller.signal);
+  }
+}
+
 async function requestAgentChat(payload) {
   if (!payload || typeof payload !== 'object') return { ok: false, error: 'Invalid agent request.' };
   const requestId = typeof payload.requestId === 'string' ? payload.requestId : '';
@@ -1157,22 +1582,21 @@ async function requestAgentChat(payload) {
   if (payload.keepAlive) body.keep_alive = payload.keepAlive;
 
   try {
-    const res = await fetch(`${normalizeBase(payload.baseUrl)}/api/chat`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-      signal: controller.signal,
-    });
-    const raw = await res.text();
+    const response = await postAgentChat(
+      `${normalizeBase(payload.baseUrl)}/api/chat`,
+      JSON.stringify(body),
+      controller,
+    );
+    const raw = response.raw;
     let data = null;
     try {
       data = JSON.parse(raw);
     } catch {
       data = null;
     }
-    if (!res.ok) {
+    if (!response.ok) {
       const detail = data && data.error ? String(data.error) : raw.slice(0, 600);
-      return { ok: false, error: `Ollama returned ${res.status}${detail ? ` — ${detail}` : ''}` };
+      return { ok: false, error: `Ollama returned ${response.status}${detail ? ` — ${detail}` : ''}` };
     }
     if (!data || data.error) {
       return { ok: false, error: data && data.error ? String(data.error) : 'Ollama returned an empty response.' };
@@ -1222,7 +1646,7 @@ function createWindow() {
     minHeight: 680,
     show: false,
     backgroundColor: '#0b0810',
-    title: 'BTR-Ollama',
+    title: 'BTR Ollama',
     autoHideMenuBar: true,
     icon: iconPath,
     webPreferences: {
@@ -1292,10 +1716,12 @@ ipcMain.handle('store:save', async (_event, payload) => {
   return { ok: true };
 });
 
-ipcMain.handle('ollama:models', async (_event, baseUrl) => {
+ipcMain.handle('ollama:models', async (_event, payload) => {
+  const baseUrl = typeof payload === 'string' ? payload : payload && payload.baseUrl;
+  const numCtx = payload && typeof payload === 'object' ? payload.numCtx : undefined;
+  const keepAlive = payload && typeof payload === 'object' ? payload.keepAlive : undefined;
   try {
-    const data = await ollamaJson(baseUrl, '/api/tags');
-    return { ok: true, models: Array.isArray(data.models) ? data.models : [] };
+    return { ok: true, ...(await listModelsWithContext(baseUrl, numCtx, keepAlive)) };
   } catch (err) {
     return { ok: false, error: describeNetworkError(err, normalizeBase(baseUrl)) };
   }
@@ -1397,6 +1823,8 @@ ipcMain.handle('agent:abort', async (_event, requestId) => {
   return { ok: true };
 });
 
+ipcMain.handle('agent:undo', async (_event, projectPath) => undoAgentChange(projectPath));
+
 ipcMain.handle('agent:tool', async (_event, payload) => {
   try {
     return await runAgentTool(payload);
@@ -1476,4 +1904,19 @@ if (!app.requestSingleInstanceLock()) {
       console.error('[BTR] final save failed', err);
     }
   });
+}
+
+/* Test hook: lets scripts/agent-checks.mjs load the real tool layer in Node. */
+if (process.env.BTR_EXPORT_TOOLS) {
+  module.exports = {
+    runAgentTool,
+    undoAgentChange,
+    canonicalAgentToolName,
+    normalizeAgentArgs,
+    requestAgentChat,
+    describeNetworkError,
+    isTransientNetworkError,
+    listModelsWithContext,
+    alignLoadedWindows,
+  };
 }

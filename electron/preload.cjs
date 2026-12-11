@@ -6,7 +6,7 @@ contextBridge.exposeInMainWorld('btr', {
   platform: process.platform,
   loadStore: () => ipcRenderer.invoke('store:load'),
   saveStore: (payload) => ipcRenderer.invoke('store:save', payload),
-  listModels: (baseUrl) => ipcRenderer.invoke('ollama:models', baseUrl),
+  listModels: (baseUrl, numCtx, keepAlive) => ipcRenderer.invoke('ollama:models', { baseUrl, numCtx, keepAlive }),
   getVersion: (baseUrl) => ipcRenderer.invoke('ollama:version', baseUrl),
   showModel: (baseUrl, model) => ipcRenderer.invoke('ollama:show', { baseUrl, model }),
   searchModels: (provider, query) => ipcRenderer.invoke('hub:search', { provider, query }),
@@ -26,6 +26,7 @@ contextBridge.exposeInMainWorld('btr', {
   agentChat: (payload) => ipcRenderer.invoke('agent:chat', payload),
   abortAgent: (requestId) => ipcRenderer.invoke('agent:abort', requestId),
   runAgentTool: (payload) => ipcRenderer.invoke('agent:tool', payload),
+  undoAgentChange: (projectPath) => ipcRenderer.invoke('agent:undo', projectPath),
   onChatEvent: (callback) => {
     const handler = (_event, data) => callback(data);
     ipcRenderer.on('chat:event', handler);

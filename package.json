@@ -11,6 +11,7 @@
     "dev": "concurrently -k \"vite\" \"wait-on tcp:5173 && cross-env BTR_DEV_URL=http://localhost:5173 electron .\"",
     "build": "tsc --noEmit && vite build",
     "start": "npm run build && electron .",
+    "test:agent": "node scripts/agent-checks.mjs",
     "dist": "npm run build && electron-builder",
     "dist:linux": "npm run build && electron-builder --linux AppImage deb"
   },

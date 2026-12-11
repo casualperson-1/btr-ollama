@@ -223,7 +223,9 @@ export function SettingsModal({ open, settings, models, connection, onClose, onS
                     </option>
                   ))}
                 </select>
-                <span className="field-hint">Applied to new chats; each chat can override it.</span>
+                <span className="field-hint">
+                  Used by new chats and every coding-agent turn. A smaller window uses less memory. Each chat can override it.
+                </span>
               </label>
             </div>
           </section>

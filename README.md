@@ -116,6 +116,7 @@ Sessions, project paths, command policy and the linked model are saved locally.
 | Tool | Access | What it does |
 | --- | --- | --- |
 | `ask_user` | pauses for you | Asks one to three clarifying questions and waits before continuing |
+| `update_plan` | automatic | Saves a short task plan with per-step status; the list shows above the conversation |
 | `list_files` | automatic | Lists project files while skipping dependencies, build output and VCS directories |
 | `read_file` | automatic | Reads a bounded line range from a text file |
 | `search_files` | automatic | Searches file contents by literal text or regular expression |
@@ -123,6 +124,8 @@ Sessions, project paths, command policy and the linked model are saved locally.
 | `write_file` | approval | Creates or replaces a file, including nested project folders |
 | `replace_in_file` | approval | Replaces an exact block in a file |
 | `run_command` | approval or auto-run | Runs a shell command in the project for installs, tests, builds, formatting and commits |
+
+The agent reads a file before it may change it, keeps a plan for longer tasks, and is asked once for a real test or build result before it finishes with unverified edits. [docs/HARNESS.md](docs/HARNESS.md) explains these design choices and the research behind them. [docs/SMALL-MODELS.md](docs/SMALL-MODELS.md) covers how 3-4B models behave on Linux troubleshooting and what the harness does about their weak spots.
 
 Every path is resolved and checked against the selected project root. Symlinks cannot escape it, `.git` and dependency directories are skipped, and sensitive `.env` files are excluded from listings and searches. Commands start in the project folder; on Linux, bubblewrap keeps the rest of the filesystem read-only and mounts only the project writable when available. Commands time out after 180 seconds by default (600 maximum), and failures return their output, stderr and exit code to the model so it can fix the cause.
 

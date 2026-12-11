@@ -101,6 +101,13 @@ export interface AgentMessage {
   error?: string;
 }
 
+export type AgentPlanStatus = 'pending' | 'in_progress' | 'completed';
+
+export interface AgentPlanStep {
+  step: string;
+  status: AgentPlanStatus;
+}
+
 export interface AgentSession {
   id: string;
   title: string;
@@ -110,6 +117,8 @@ export interface AgentSession {
   autoAcceptCommands?: boolean;
   /** The first task has completed its clarification question. */
   briefed?: boolean;
+  /** The agent's current task list, kept in the session so it survives restarts. */
+  plan?: AgentPlanStep[];
   messages: AgentMessage[];
   createdAt: number;
   updatedAt: number;
@@ -257,7 +266,17 @@ export interface BtrBridge {
     conversations: Conversation[];
     agentSessions: AgentSession[];
   }) => Promise<{ ok: boolean }>;
-  listModels: (baseUrl: string) => Promise<{ ok: boolean; models?: OllamaModel[]; error?: string }>;
+  listModels: (
+    baseUrl: string,
+    numCtx?: number,
+    keepAlive?: string,
+  ) => Promise<{
+    ok: boolean;
+    models?: OllamaModel[];
+    error?: string;
+    contextWindow?: number | null;
+    reloaded?: string[];
+  }>;
   getVersion: (baseUrl: string) => Promise<{ ok: boolean; version?: string; error?: string }>;
   showModel: (baseUrl: string, model: string) => Promise<{ ok: boolean; info?: OllamaShowInfo; error?: string }>;
   searchModels: (
@@ -306,6 +325,12 @@ export interface BtrBridge {
     name: string;
     args: Record<string, unknown>;
   }) => Promise<AgentToolResult>;
+  undoAgentChange: (projectPath: string) => Promise<{
+    ok: boolean;
+    output?: string;
+    error?: string;
+    meta?: { path?: string; remaining?: number };
+  }>;
   onChatEvent: (callback: (event: ChatEvent) => void) => () => void;
 }
 

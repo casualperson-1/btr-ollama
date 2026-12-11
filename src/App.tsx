@@ -4,8 +4,6 @@ import type {
   AgentMessage,
   AgentQuestionRequest,
   AgentSession,
-  AgentToolCall,
-  AgentToolResult,
   ChatEvent,
   ConnectionState,
   Conversation,
@@ -30,14 +28,9 @@ import {
 import { clamp, cn, estimatePromptTokens, estimateTokens } from './lib/format';
 import { conversationToMarkdown, slugify } from './lib/export';
 import { readImageAttachments } from './lib/attachments';
-import {
-  AGENT_BRIEF_INSTRUCTION,
-  AGENT_BRIEF_TOOLS,
-  AGENT_MAX_STEPS,
-  AGENT_READ_TOOLS,
-  AGENT_TOOLS,
-  buildAgentApiMessages,
-} from './lib/agent';
+import { runAgentSession } from './lib/agentRun';
+import { applySkillPrompt, findSkill, type Skill } from './lib/skills';
+import { commandItem, findCommand, parseSlash, type SlashItem } from './lib/slash';
 import { Sidebar } from './components/Sidebar';
 import { ChatHeader } from './components/ChatHeader';
 import { MessageList } from './components/MessageList';
@@ -48,6 +41,7 @@ import { ConfirmDialog } from './components/ConfirmDialog';
 import { Toasts, type ToastItem, type ToastTone } from './components/Toasts';
 import { Intro } from './components/Intro';
 import { CodeWorkspace } from './components/CodeWorkspace';
+import { CommandsDialog } from './components/CommandsDialog';
 import { Logo } from './components/icons';
 import { applyTheme, resolveTheme } from './lib/theme';
 
@@ -99,6 +93,7 @@ export default function App() {
   const [agentRun, setAgentRun] = useState<{ sessionId: string; requestId: string } | null>(null);
   const [approval, setApproval] = useState<AgentApprovalRequest | null>(null);
   const [agentQuestion, setAgentQuestion] = useState<AgentQuestionRequest | null>(null);
+  const [showCommands, setShowCommands] = useState(false);
 
   const activeConversation = conversations.find((conversation) => conversation.id === activeId) ?? conversations[0] ?? null;
   const activeRef = useRef<Conversation | null>(null);
@@ -113,6 +108,7 @@ export default function App() {
   const agentBusyRef = useRef(false);
   const agentRequestRef = useRef<string | null>(null);
   const agentStopRef = useRef(false);
+  const slashHandlerRef = useRef<(text: string) => boolean>(() => false);
   const approvalResolver = useRef<((approved: boolean) => void) | null>(null);
   const questionResolver = useRef<((answer: string | null) => void) | null>(null);
   const autoAcceptSessionsRef = useRef<Record<string, boolean>>({});
@@ -141,19 +137,28 @@ export default function App() {
   /* connection                                                        */
   /* ---------------------------------------------------------------- */
 
-  const connect = useCallback(async (baseUrl: string) => {
+  const connect = useCallback(async (baseUrl: string, numCtx?: number, keepAlive?: string) => {
     setConnection((prev) => ({ ...prev, state: 'connecting', error: undefined }));
     setModelsLoading(true);
-    const [list, version] = await Promise.all([bridge.listModels(baseUrl), bridge.getVersion(baseUrl)]);
+    const [list, version] = await Promise.all([
+      bridge.listModels(baseUrl, numCtx, keepAlive),
+      bridge.getVersion(baseUrl),
+    ]);
     setModelsLoading(false);
     if (list.ok) {
       setModels(list.models ?? []);
       setConnection({ state: 'online', version: version.ok ? version.version : undefined });
+      if (list.reloaded && list.reloaded.length > 0) {
+        toast(
+          `Reloaded the loaded model at ${list.contextWindow?.toLocaleString() ?? numCtx} tokens from Settings.`,
+          'info',
+        );
+      }
     } else {
       setModels([]);
       setConnection({ state: 'offline', error: list.error });
     }
-  }, []);
+  }, [toast]);
 
   useEffect(() => {
     let cancelled = false;
@@ -172,7 +177,7 @@ export default function App() {
       setActiveAgentId(mostRecentAgent?.id ?? null);
       setHydrated(true);
       setIntroOpen(!data.settings.introSeen);
-      await connect(data.settings.baseUrl);
+      await connect(data.settings.baseUrl, data.settings.params.num_ctx, data.settings.keepAlive);
     })();
     return () => {
       cancelled = true;
@@ -504,6 +509,7 @@ export default function App() {
       const images = draftImages;
       const conversation = activeRef.current;
       if ((!content && images.length === 0) || !conversation) return;
+      if (slashHandlerRef.current(content)) return;
       if (streamRef.current) {
         toast('A response is already generating.', 'info');
         return;
@@ -661,6 +667,21 @@ export default function App() {
     [patchActive],
   );
 
+  const applySkill = useCallback(
+    (skill: Skill) => {
+      const conversation = activeRef.current;
+      if (!conversation) return;
+      const nextPrompt = applySkillPrompt(conversation.systemPrompt, skill);
+      if (nextPrompt === conversation.systemPrompt) {
+        toast(`"${skill.name}" is already in the system prompt.`, 'info');
+        return;
+      }
+      setSystemPrompt(nextPrompt);
+      toast(`Skill "${skill.name}" added to the system prompt.`, 'success');
+    },
+    [setSystemPrompt, toast],
+  );
+
   const setThink = useCallback(
     (value: boolean | null) => {
       patchActive((conversation) => ({ ...conversation, think: value, updatedAt: Date.now() }));
@@ -745,19 +766,100 @@ export default function App() {
     (next: Settings) => {
       setSettings(next);
       setShowSettings(false);
-      void connect(next.baseUrl);
+      void connect(next.baseUrl, next.params.num_ctx, next.keepAlive);
       toast('Settings saved.', 'success');
     },
     [connect, toast],
   );
 
   const retryConnection = useCallback(() => {
-    void connect(settings.baseUrl);
-  }, [connect, settings.baseUrl]);
+    void connect(settings.baseUrl, settings.params.num_ctx, settings.keepAlive);
+  }, [connect, settings.baseUrl, settings.params.num_ctx, settings.keepAlive]);
 
   const toggleTheme = useCallback(() => {
     setSettings((prev) => ({ ...prev, theme: resolvedTheme === 'dark' ? 'light' : 'dark' }));
   }, [resolvedTheme]);
+
+  const runChatSlash = useCallback(
+    (item: SlashItem) => {
+      setDraft('');
+      if (item.kind === 'skill') {
+        const skill = findSkill(item.id);
+        if (skill) applySkill(skill);
+        return;
+      }
+      switch (item.id) {
+        case 'help':
+        case 'skills':
+          setShowCommands(true);
+          return;
+        case 'new':
+          newChat();
+          return;
+        case 'clear':
+          requestClearContext();
+          return;
+        case 'system':
+          setDraft('/system ');
+          return;
+        case 'export':
+          void exportConversation();
+          return;
+        case 'agent':
+          setMode('code');
+          return;
+        case 'settings':
+          setShowSettings(true);
+          return;
+        case 'theme':
+          toggleTheme();
+          return;
+        default:
+          return;
+      }
+    },
+    [applySkill, exportConversation, newChat, requestClearContext, toggleTheme],
+  );
+
+  slashHandlerRef.current = (text: string) => {
+    const parsed = parseSlash(text);
+    if (!parsed) return false;
+    const command = findCommand(parsed.name, 'chat');
+    if (!command) return false;
+    if (streamRef.current && !['help', 'skills', 'settings', 'theme'].includes(command.id)) {
+      toast('Stop the current response first.', 'info');
+      return true;
+    }
+    if (command.id === 'system') {
+      if (!parsed.arg) {
+        setDraft('/system ');
+        toast('Write the system prompt after /system.', 'info');
+        return true;
+      }
+      setSystemPrompt(parsed.arg);
+      setDraft('');
+      toast('System prompt replaced.', 'success');
+      return true;
+    }
+    if (command.id === 'skill') {
+      const skill = findSkill(parsed.arg);
+      if (!skill) {
+        toast(
+          parsed.arg
+            ? `Unknown skill "${parsed.arg}". Type /skills to see the list.`
+            : 'Write a skill name after /skill.',
+          'error',
+        );
+        return true;
+      }
+      applySkill(skill);
+      setDraft('');
+      return true;
+    }
+    setDraft('');
+    runChatSlash(commandItem(command));
+    return true;
+  };
 
   const enterWorkspace = useCallback(() => {
     setIntroOpen(false);
@@ -850,6 +952,28 @@ export default function App() {
     resolveQuestion?.(null);
   }, []);
 
+  const undoAgentChange = useCallback(async () => {
+    const session = activeAgent;
+    if (!session) return;
+    if (agentBusyRef.current) {
+      toast('Stop the current coding task first.', 'info');
+      return;
+    }
+    const result = await bridge.undoAgentChange(session.projectPath);
+    if (!result.ok) {
+      toast(result.error || 'Could not undo the last change.', 'error');
+      return;
+    }
+    appendAgentMessage(session.id, {
+      id: uid(),
+      role: 'assistant',
+      content: `Undid the last file change. ${result.output || ''}`.trim(),
+      createdAt: Date.now(),
+      model: session.model,
+    });
+    toast(result.output || 'Last change undone.', 'success');
+  }, [activeAgent, appendAgentMessage, toast]);
+
   const newAgentProject = useCallback(async () => {
     if (agentBusyRef.current) {
       toast('Stop the current coding task first.', 'info');
@@ -891,6 +1015,30 @@ export default function App() {
     setActiveAgentId(id);
     setAgentDraft('');
   }, []);
+
+  const runCodeSlash = useCallback(
+    (item: SlashItem) => {
+      if (item.kind !== 'command') return;
+      setAgentDraft('');
+      switch (item.id) {
+        case 'help':
+          setShowCommands(true);
+          return;
+        case 'chat':
+          setMode('chat');
+          return;
+        case 'settings':
+          setShowSettings(true);
+          return;
+        case 'theme':
+          toggleTheme();
+          return;
+        default:
+          return;
+      }
+    },
+    [toggleTheme],
+  );
 
   const linkAgentModel = useCallback(
     (name: string) => {
@@ -946,14 +1094,24 @@ export default function App() {
   const sendAgentTask = useCallback(
     async (text?: string) => {
       const content = (text ?? agentDraft).trim();
-      const session = activeAgentRef.current;
-      if (!content || !session || agentBusyRef.current) return;
+      const command = parseSlash(content);
+      const slashCommand = command ? findCommand(command.name, 'code') : undefined;
+      if (slashCommand) {
+        if (agentBusyRef.current && !['help', 'settings', 'theme'].includes(slashCommand.id)) {
+          toast('Stop the current coding task first.', 'info');
+          return;
+        }
+        runCodeSlash(commandItem(slashCommand));
+        return;
+      }
+      if (!content || !activeAgent || agentBusyRef.current) return;
+      const session = activeAgent;
       if (!session.model || !agentModels.some((item) => item.name === session.model)) {
         toast('Link a tool-capable coding model first.', 'error');
         return;
       }
       if (connection.state === 'offline') {
-        toast('Ollama is offline — retry the connection first.', 'error');
+        toast('Ollama is offline \u2014 retry the connection first.', 'error');
         return;
       }
 
@@ -963,11 +1121,10 @@ export default function App() {
         content,
         createdAt: Date.now(),
       };
-      let history = [...session.messages, userMessage];
       const nextSession: AgentSession = {
         ...session,
         title: session.messages.length === 0 ? titleFromText(content) : session.title,
-        messages: history,
+        messages: [...session.messages, userMessage],
         updatedAt: Date.now(),
       };
       setAgentSessions((prev) => prev.map((item) => (item.id === session.id ? nextSession : item)));
@@ -977,364 +1134,39 @@ export default function App() {
       agentStopRef.current = false;
       setAgentRun({ sessionId: session.id, requestId: '' });
 
-      let finished = false;
-      let stopped = false;
-      try {
-        if (!session.briefed && session.messages.length === 0) {
-          const briefRequestId = uid();
-          agentRequestRef.current = briefRequestId;
-          setAgentRun({ sessionId: session.id, requestId: briefRequestId });
-          const briefSession: AgentSession = { ...session, messages: history };
-          const briefMessages = buildAgentApiMessages(briefSession);
-          briefMessages.splice(1, 0, { role: 'system', content: AGENT_BRIEF_INSTRUCTION });
-          const briefResult = await bridge.agentChat({
-            requestId: briefRequestId,
-            baseUrl: settings.baseUrl,
-            model: session.model,
-            messages: briefMessages,
-            tools: AGENT_BRIEF_TOOLS,
-            options: {
-              ...settings.params,
-              temperature: 0.2,
-              num_ctx: Math.max(16384, settings.params.num_ctx),
-              num_predict: 1024,
-            },
-            keepAlive: settings.keepAlive,
-          });
-          if (!briefResult.ok) {
-            if (briefResult.aborted || agentStopRef.current) {
-              stopped = true;
-              return;
-            }
-            const failure: AgentMessage = {
-              id: uid(),
-              role: 'assistant',
-              content: '',
-              createdAt: Date.now(),
-              model: session.model,
-              error: briefResult.error || 'The coding model could not prepare clarifying questions.',
-            };
-            appendAgentMessage(session.id, failure);
-            history = [...history, failure];
-            toast(failure.error || 'The coding model could not prepare clarifying questions.', 'error');
-            return;
-          }
+      const run = await runAgentSession({
+        session,
+        userMessage,
+        settings,
+        bridge,
+        ui: {
+          appendMessage: appendAgentMessage,
+          updateMessage: updateAgentMessage,
+          patchSession: patchAgentSession,
+          getSession: (id) => agentSessionsRef.current.find((item) => item.id === id),
+          autoAcceptCommands: (id) => {
+            const current = agentSessionsRef.current.find((item) => item.id === id);
+            return Boolean(
+              autoAcceptSessionsRef.current[id]
+                ?? current?.autoAcceptCommands
+                ?? settings.agentAutoAcceptCommands,
+            );
+          },
+          askApproval,
+          askQuestion,
+          toast,
+          shouldStop: () => agentStopRef.current,
+          onRequest: (requestId) => setAgentRun({ sessionId: session.id, requestId }),
+        },
+      });
 
-          const briefText = briefResult.message?.content?.trim() ?? '';
-          const briefCall = (briefResult.message?.tool_calls ?? []).find((call) => call.name === 'ask_user');
-          const askedQuestion = briefCall ? String(briefCall.arguments?.question ?? '').trim() : '';
-          const textQuestion = !askedQuestion && briefText.includes('?') ? briefText.slice(0, 2000) : '';
-          const question = askedQuestion
-            || textQuestion
-            || 'Before I start, what should the finished result look like, and are there any constraints, existing patterns, or approaches I should use or avoid?';
-          const briefOptions = briefCall && Array.isArray(briefCall.arguments?.options)
-            ? briefCall.arguments.options.map((option) => String(option).trim()).filter(Boolean).slice(0, 4)
-            : [];
-          const call: AgentToolCall = {
-            name: 'ask_user',
-            arguments: { question, ...(briefOptions.length ? { options: briefOptions } : {}) },
-          };
-          const assistant: AgentMessage = {
-            id: uid(),
-            role: 'assistant',
-            content: briefCall ? briefText : '',
-            createdAt: Date.now(),
-            model: session.model,
-            toolCalls: [call],
-          };
-          const toolMessage: AgentMessage = {
-            id: uid(),
-            role: 'tool',
-            content: '',
-            createdAt: Date.now(),
-            toolName: 'ask_user',
-            toolArguments: call.arguments,
-            toolStatus: 'waiting',
-          };
-          appendAgentMessage(session.id, assistant);
-          appendAgentMessage(session.id, toolMessage);
-
-          const answer = await askQuestion({
-            sessionId: session.id,
-            messageId: toolMessage.id,
-            question,
-            options: briefOptions,
-          });
-          if (agentStopRef.current) {
-            updateAgentMessage(session.id, toolMessage.id, {
-              toolStatus: 'denied',
-              toolError: 'Stopped by user.',
-            });
-            stopped = true;
-            return;
-          }
-          const answerText = (answer ?? '').trim();
-          const resultText = answerText
-            ? `User answer:\n${answerText}`
-            : 'The user skipped the question. Proceed with sensible defaults and state your assumptions clearly.';
-          const answered: AgentMessage = {
-            ...toolMessage,
-            toolStatus: 'done',
-            toolResult: resultText,
-          };
-          updateAgentMessage(session.id, toolMessage.id, {
-            toolStatus: 'done',
-            toolResult: resultText,
-          });
-          patchAgentSession(session.id, (item) => ({ ...item, briefed: true, updatedAt: Date.now() }));
-          history = [...history, assistant, answered];
-        }
-
-        for (let step = 0; step < AGENT_MAX_STEPS; step += 1) {
-          if (agentStopRef.current) {
-            stopped = true;
-            break;
-          }
-          const requestId = uid();
-          agentRequestRef.current = requestId;
-          setAgentRun({ sessionId: session.id, requestId });
-          const apiSession: AgentSession = { ...session, messages: history };
-          const result = await bridge.agentChat({
-            requestId,
-            baseUrl: settings.baseUrl,
-            model: session.model,
-            messages: buildAgentApiMessages(apiSession),
-            tools: AGENT_TOOLS,
-            options: {
-              ...settings.params,
-              temperature: 0.15,
-              num_ctx: Math.max(32768, settings.params.num_ctx),
-              num_predict: 8192,
-            },
-            keepAlive: settings.keepAlive,
-          });
-
-          if (!result.ok) {
-            if (result.aborted || agentStopRef.current) {
-              stopped = true;
-              break;
-            }
-            const failure: AgentMessage = {
-              id: uid(),
-              role: 'assistant',
-              content: '',
-              createdAt: Date.now(),
-              model: session.model,
-              error: result.error || 'The coding model request failed.',
-            };
-            appendAgentMessage(session.id, failure);
-            history = [...history, failure];
-            toast(failure.error || 'The coding model request failed.', 'error');
-            break;
-          }
-
-          const responseContent = result.message?.content?.trim() ?? '';
-          const toolCalls = result.message?.tool_calls ?? [];
-          const assistant: AgentMessage = {
-            id: uid(),
-            role: 'assistant',
-            content: responseContent,
-            createdAt: Date.now(),
-            model: session.model,
-            toolCalls: toolCalls.length ? toolCalls : undefined,
-          };
-          appendAgentMessage(session.id, assistant);
-          history = [...history, assistant];
-
-          if (toolCalls.length === 0) {
-            finished = true;
-            if (!responseContent) {
-              const note: AgentMessage = {
-                id: uid(),
-                role: 'assistant',
-                content: '',
-                createdAt: Date.now(),
-                model: session.model,
-                error: 'The model returned no answer or tool calls. Try another tool-capable model.',
-              };
-              appendAgentMessage(session.id, note);
-              history = [...history, note];
-            }
-            break;
-          }
-
-          for (const call of toolCalls) {
-            if (agentStopRef.current) {
-              stopped = true;
-              break;
-            }
-            const known = AGENT_TOOLS.some((tool) => tool.function.name === call.name);
-            const mutating = !AGENT_READ_TOOLS.has(call.name);
-            const currentSession = agentSessionsRef.current.find((item) => item.id === session.id) ?? session;
-            const autoCommand = call.name === 'run_command'
-              && Boolean(
-                autoAcceptSessionsRef.current[session.id]
-                  ?? currentSession.autoAcceptCommands
-                  ?? settings.agentAutoAcceptCommands,
-              );
-            const toolMessage: AgentMessage = {
-              id: uid(),
-              role: 'tool',
-              content: '',
-              createdAt: Date.now(),
-              toolName: call.name,
-              toolArguments: call.arguments,
-              toolStatus: !known
-                ? 'error'
-                : call.name === 'ask_user'
-                  ? 'waiting'
-                  : mutating && !autoCommand
-                    ? 'pending'
-                    : 'running',
-              toolError: known ? undefined : `Unknown tool: ${call.name}`,
-            };
-            appendAgentMessage(session.id, toolMessage);
-            history = [...history, toolMessage];
-
-            if (!known) continue;
-
-            if (call.name === 'ask_user') {
-              const question = String(call.arguments?.question ?? '').trim();
-              if (!question) {
-                const failed: AgentMessage = {
-                  ...toolMessage,
-                  toolStatus: 'error',
-                  toolError: 'The model asked an empty question.',
-                };
-                updateAgentMessage(session.id, toolMessage.id, {
-                  toolStatus: 'error',
-                  toolError: failed.toolError,
-                });
-                history[history.length - 1] = failed;
-                continue;
-              }
-              const rawOptions = Array.isArray(call.arguments?.options) ? call.arguments.options : [];
-              const options = rawOptions
-                .map((option) => String(option).trim())
-                .filter(Boolean)
-                .slice(0, 4);
-              const answer = await askQuestion({
-                sessionId: session.id,
-                messageId: toolMessage.id,
-                question,
-                options,
-              });
-              if (agentStopRef.current) {
-                updateAgentMessage(session.id, toolMessage.id, {
-                  toolStatus: 'denied',
-                  toolError: 'Stopped by user.',
-                });
-                stopped = true;
-                break;
-              }
-              const answerText = (answer ?? '').trim();
-              const resultText = answerText
-                ? `User answer:\n${answerText}`
-                : 'The user skipped the question. Proceed with sensible defaults and state your assumptions clearly.';
-              const answered: AgentMessage = {
-                ...toolMessage,
-                toolStatus: 'done',
-                toolResult: resultText,
-              };
-              updateAgentMessage(session.id, toolMessage.id, {
-                toolStatus: 'done',
-                toolResult: resultText,
-              });
-              history[history.length - 1] = answered;
-              continue;
-            }
-
-            if (mutating && !autoCommand) {
-              const approved = await askApproval({
-                sessionId: session.id,
-                messageId: toolMessage.id,
-                call,
-              });
-              if (!approved || agentStopRef.current) {
-                const denied: AgentMessage = {
-                  ...toolMessage,
-                  toolStatus: 'denied',
-                  toolError: 'Denied by user.',
-                };
-                updateAgentMessage(session.id, toolMessage.id, {
-                  toolStatus: 'denied',
-                  toolError: 'Denied by user.',
-                });
-                history[history.length - 1] = denied;
-                if (agentStopRef.current) {
-                  stopped = true;
-                  break;
-                }
-                continue;
-              }
-            }
-
-            updateAgentMessage(session.id, toolMessage.id, { toolStatus: 'running' });
-            let toolResult: AgentToolResult;
-            try {
-              toolResult = await bridge.runAgentTool({
-                projectPath: session.projectPath,
-                name: call.name,
-                args: call.arguments,
-              });
-            } catch (error) {
-              toolResult = {
-                ok: false,
-                error: error instanceof Error ? error.message : 'The tool failed.',
-              };
-            }
-            const finalTool: AgentMessage = {
-              ...toolMessage,
-              toolStatus: toolResult.ok ? 'done' : 'error',
-              toolResult: toolResult.output,
-              toolError: toolResult.ok ? undefined : toolResult.error || 'The tool failed.',
-            };
-            updateAgentMessage(session.id, toolMessage.id, {
-              toolStatus: finalTool.toolStatus,
-              toolResult: finalTool.toolResult,
-              toolError: finalTool.toolError,
-            });
-            history[history.length - 1] = finalTool;
-            if (agentStopRef.current) {
-              stopped = true;
-              break;
-            }
-          }
-
-          if (stopped) break;
-        }
-
-        if (!finished && !stopped) {
-          const note: AgentMessage = {
-            id: uid(),
-            role: 'assistant',
-            content: '',
-            createdAt: Date.now(),
-            model: session.model,
-            error: `Stopped after ${AGENT_MAX_STEPS} model turns. Send a follow-up to keep going.`,
-          };
-          appendAgentMessage(session.id, note);
-          toast('The agent reached its step limit.', 'info');
-        }
-      } catch (error) {
-        const message = error instanceof Error ? error.message : 'The coding agent stopped unexpectedly.';
-        appendAgentMessage(session.id, {
-          id: uid(),
-          role: 'assistant',
-          content: '',
-          createdAt: Date.now(),
-          model: session.model,
-          error: message,
-        });
-        toast(message, 'error');
-      } finally {
-        agentBusyRef.current = false;
-        agentRequestRef.current = null;
-        setAgentRun(null);
-        if (stopped) toast('Agent stopped.', 'info');
-      }
+      agentBusyRef.current = false;
+      agentRequestRef.current = null;
+      setAgentRun(null);
+      if (run.stopped) toast('Agent stopped.', 'info');
     },
     [
+      activeAgent,
       agentDraft,
       agentModels,
       appendAgentMessage,
@@ -1342,6 +1174,7 @@ export default function App() {
       askQuestion,
       connection.state,
       patchAgentSession,
+      runCodeSlash,
       settings,
       toast,
       updateAgentMessage,
@@ -1509,6 +1342,7 @@ export default function App() {
           onChangeDraft={setAgentDraft}
           onSend={sendAgentTask}
           onStop={stopAgent}
+          onCommand={runCodeSlash}
           onUsePrompt={setAgentDraft}
           onModelChange={linkAgentModel}
           onNewProject={newAgentProject}
@@ -1517,6 +1351,14 @@ export default function App() {
           onResolveApproval={settleApproval}
           onResolveQuestion={settleQuestion}
           onSetAutoAcceptCommands={setAgentAutoAcceptCommands}
+          undoAvailable={Boolean(
+            activeAgent?.messages.some(
+              (message) =>
+                message.toolStatus === 'done'
+                && (message.toolName === 'write_file' || message.toolName === 'replace_in_file'),
+            ),
+          )}
+          onUndoLastChange={undoAgentChange}
         />
       ) : (
         <>
@@ -1561,6 +1403,7 @@ export default function App() {
               onChange={setDraft}
               onAttach={attachImages}
               onRemoveImage={removeDraftImage}
+              onCommand={runChatSlash}
               onSend={() => send()}
               onStop={stop}
             />
@@ -1606,6 +1449,17 @@ export default function App() {
         danger={confirmRequest?.danger}
         onConfirm={() => confirmRequest?.action()}
         onCancel={() => setConfirmRequest(null)}
+      />
+
+      <CommandsDialog
+        open={showCommands}
+        scope={mode === 'code' ? 'code' : 'chat'}
+        onClose={() => setShowCommands(false)}
+        onPick={(item) => {
+          setShowCommands(false);
+          if (mode === 'code') runCodeSlash(item);
+          else runChatSlash(item);
+        }}
       />
 
       <Toasts toasts={toasts} />
